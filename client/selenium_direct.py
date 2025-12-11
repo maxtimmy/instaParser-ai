@@ -34,6 +34,27 @@ class InstagramDirectClient:
         self._last_seen_preview_by_username: Dict[str, str] = {}
         self._poll_initialized: bool = False
 
+    @staticmethod
+    def _normalize_text_value(raw: Optional[str]) -> Optional[str]:
+        """
+        Нормализует текст так, чтобы корректно обрабатывались эмодзи
+        и суррогатные пары из WebDriver.
+
+        Selenium/Chrome иногда возвращают строки с "сырыми" суррогатами
+        (например, '\\ud83d\\ude02'), которые при сохранении в БД или
+        выводе могут ломаться. Этот хелпер прогоняет строку через
+        utf-16 с режимом surrogatepass, чтобы получить валидный Unicode.
+        """
+        if raw is None:
+            return None
+        s = raw.strip()
+        if not s:
+            return s
+        try:
+            return s.encode("utf-16", "surrogatepass").decode("utf-16")
+        except UnicodeError:
+            return s
+
     def _load_cookies_if_exist(self, path: str = "cookies.json") -> bool:
         import os, json
         if not os.path.exists(path):
@@ -343,7 +364,6 @@ class InstagramDirectClient:
                     EC.element_to_be_clickable((By.XPATH, xpath))
                 )
                 self._driver.execute_script("arguments[0].click();", dialog_button)
-                time.sleep(2)
                 return
             except StaleElementReferenceException:
                 if attempt == retries - 1:
@@ -393,7 +413,7 @@ class InstagramDirectClient:
         # Стартуем всегда с самого верха списка, чтобы никого не пропустить
         try:
             self._driver.execute_script("arguments[0].scrollTop = 0;", container)
-            time.sleep(0.5)
+            time.sleep(0.2)
         except StaleElementReferenceException:
             print(f"[WARN] Контейнер списка диалогов устарел перед поиском {username}")
             return
@@ -408,7 +428,6 @@ class InstagramDirectClient:
                     dialog_button = self._driver.find_element(By.XPATH, xpath)
                     # Нашли — кликаем и выходим
                     self._driver.execute_script("arguments[0].click();", dialog_button)
-                    time.sleep(2)
                     return
                 except NoSuchElementException:
                     # не видно — скроллим ниже
@@ -419,7 +438,7 @@ class InstagramDirectClient:
                     container,
                     scroll_step,
                 )
-                time.sleep(0.7)
+                time.sleep(0.3)
 
             except StaleElementReferenceException:
                 # Пытаемся восстановить контейнер и продолжить
@@ -467,29 +486,20 @@ class InstagramDirectClient:
         - сначала пробуем textarea с placeholder,
         - затем contenteditable div[role='textbox'].
         """
-        # Пробуем textarea
+        short_wait = WebDriverWait(self._driver, 5)
+
         input_el = None
         try:
-            input_el = self._wait.until(
+            input_el = short_wait.until(
                 EC.presence_of_element_located(
-                    (
-                        By.CSS_SELECTOR,
-                        "textarea[placeholder]",
-                    )
+                    (By.CSS_SELECTOR, "textarea[placeholder]")
                 )
             )
         except TimeoutException:
-            input_el = None
-
-        # Фолбэк: contenteditable div
-        if input_el is None:
             try:
-                input_el = self._wait.until(
+                input_el = short_wait.until(
                     EC.presence_of_element_located(
-                        (
-                            By.XPATH,
-                            "//div[@role='textbox' and @contenteditable='true']",
-                        )
+                        (By.XPATH, "//div[@role='textbox' and @contenteditable='true']")
                     )
                 )
             except TimeoutException:
@@ -498,9 +508,13 @@ class InstagramDirectClient:
 
         try:
             input_el.click()
+        except Exception:
+            pass
+
+        # clear можно попробовать убрать/заменить, чтобы не тупить лишний раз
+        try:
             input_el.clear()
         except Exception:
-            # на contenteditable clear может не сработать — просто продолжаем
             pass
 
         input_el.send_keys(text)
@@ -644,6 +658,34 @@ class InstagramDirectClient:
         except Exception:
             return []
 
+    def _extract_text_from_bubble(self, bubble) -> Optional[str]:
+        """
+        Достаёт текст сообщения из bubble-элемента.
+        Возвращает None, если текст не найден или пустой.
+        """
+        try:
+            text_nodes = bubble.find_elements(
+                By.XPATH,
+                ".//*[@dir='auto' and normalize-space(text())!='']",
+            )
+        except StaleElementReferenceException:
+            return None
+
+        if not text_nodes:
+            return None
+
+        try:
+            raw = text_nodes[0].text
+        except StaleElementReferenceException:
+            return None
+
+        text = self._normalize_text_value(raw)
+
+        if not text:
+            return None
+
+        return text
+
     def _wait_chat_loaded(self, timeout: int = 20) -> None:
         """
         Ждёт, пока чат после клика по контакту полностью загрузится:
@@ -655,9 +697,143 @@ class InstagramDirectClient:
                 lambda d: bool(self._find_message_bubbles()) or d.find_elements(By.CSS_SELECTOR, "main[role='main']")
             )
             # даём UI чуть времени стабилизироваться
-            time.sleep(1.0)
+            time.sleep(0.3)
         except TimeoutException:
             print("[WARN] Не дождались полной загрузки чата (timeout), пробуем парсить то, что есть.")
+
+
+    def fetch_new_incoming_burst(
+        self,
+        username: str,
+        last_out_text: Optional[str] = None,
+        max_scrolls: int = 3,
+    ) -> list[MessageSnapshot]:
+        """
+        Открывает чат и возвращает "пачку" новых входящих сообщений:
+        все подряд идущие снизу сообщения собеседника ДО нашего последнего ответа.
+
+        ВАЖНО:
+        Здесь мы НЕ крутим чат до самого верха, а смотрим только нижнюю часть
+        (последние несколько десятков сообщений), чтобы работать именно
+        с актуальными сообщениями и не трогать старую историю.
+        """
+        # 1. Открываем чат и ждём загрузки
+        self.open_chat_by_username(username)
+        self._wait_chat_loaded()
+
+        # 2. Берём только нижние сообщения из текущего DOM
+        all_msgs = self._collect_bottom_messages_from_chat(
+            contact_username=username,
+            limit=50,
+        )
+        if not all_msgs:
+            return []
+
+        # Подробный дамп "хвоста" чата для отладки
+        print(f"[BURST-DEBUG] @{username}: всего в нижнем хвосте {len(all_msgs)} сообщений")
+        for i, m in enumerate(all_msgs):
+            try:
+                s = getattr(m, "sender", "?")
+                t = getattr(m, "text", "")
+            except Exception:
+                s = "?"
+                t = "<error>"
+            print(f"[BURST-DEBUG] all[{i}]: sender={s!r}, text={t!r}")
+
+        # 3. Пытаемся найти "pivot" — последнее сообщение, которое уже есть в БД
+        # (last_out_text). Всё, что идёт ПОСЛЕ него в хвосте, считаем новой пачкой.
+        burst: list[MessageSnapshot] = []
+
+        clean_last_out = (last_out_text or "").strip() if last_out_text else None
+
+        pivot_index: Optional[int] = None
+        if clean_last_out:
+            for i in range(len(all_msgs) - 1, -1, -1):
+                txt = (all_msgs[i].text or "").strip()
+                if txt == clean_last_out:
+                    pivot_index = i
+                    print(f"[BURST-DEBUG] pivot найден на all[{i}] с текстом: {txt!r}")
+                    break
+
+        if pivot_index is not None:
+            # Берём все сообщения после pivot как новую пачку.
+            for msg in all_msgs[pivot_index + 1 :]:
+                text = (msg.text or "").strip()
+                if not text:
+                    continue
+                print(f"[BURST-DEBUG] add after pivot: text={text!r}")
+                burst.append(msg)
+        else:
+            # Фолбэк: старое поведение — идём снизу вверх и собираем только входящие до первой "self".
+            print("[BURST-DEBUG] pivot не найден, перехожу к фолбэку сканирования снизу вверх")
+            for msg in reversed(all_msgs):
+                text = (msg.text or "").strip()
+                sender = getattr(msg, "sender", "peer")
+                print(f"[BURST-DEBUG] scan (fallback): sender={sender!r}, text={text!r}")
+                if not text:
+                    continue
+                if sender == "self":
+                    print(f"[BURST-DEBUG] fallback stop on self message: {text!r}")
+                    break
+                print(f"[BURST-DEBUG] fallback add to burst: text={text!r}")
+                burst.append(msg)
+
+        burst.reverse()
+        return burst
+    def _collect_bottom_messages_from_chat(
+        self,
+        contact_username: str,
+        limit: int = 50,
+    ) -> list[MessageSnapshot]:
+        """
+        Собирает только нижнюю часть истории чата (последние `limit` сообщений)
+        без агрессивного скролла вверх.
+
+        Используется для real-time обработки "новых пачек" сообщений:
+        нам важнее актуальный хвост диалога, а не самый верх истории.
+        """
+        try:
+            bubbles = self._find_message_bubbles()
+        except Exception:
+            return []
+
+        if not bubbles:
+            return []
+
+        # Берём только последние `limit` пузырей в DOM-порядке (сверху вниз).
+        tail = bubbles[-limit:]
+        scraped_at = datetime.now(timezone.utc)
+        snapshots: list[MessageSnapshot] = []
+
+        for bubble in tail:
+            try:
+                text_nodes = bubble.find_elements(
+                    By.XPATH,
+                    ".//*[@dir='auto' and normalize-space(text())!='']",
+                )
+                if not text_nodes:
+                    continue
+                raw = text_nodes[0].text
+            except StaleElementReferenceException:
+                continue
+
+            text = self._normalize_text_value(raw)
+
+            if not text:
+                continue
+
+            sender = self._detect_sender(bubble)
+
+            snapshot = MessageSnapshot(
+                contact_username=contact_username,
+                sender=sender,
+                text=text,
+                timestamp_utc=None,
+                scraped_at_utc=scraped_at,
+            )
+            snapshots.append(snapshot)
+
+        return snapshots
 
     def fetch_messages_for_contact(self, username: str, max_scrolls: int = 0) -> list[MessageSnapshot]:
         """
@@ -752,9 +928,11 @@ class InstagramDirectClient:
                         )
                         if not text_nodes:
                             continue
-                        text = text_nodes[0].text.strip()
+                        raw = text_nodes[0].text
                     except StaleElementReferenceException:
                         continue
+
+                    text = self._normalize_text_value(raw)
 
                     if not text:
                         continue
@@ -886,7 +1064,7 @@ class InstagramDirectClient:
         import time
         if self._load_cookies_if_exist():
             self._driver.get(f"{self._base_url}/direct/inbox/")
-            time.sleep(3)
+
             if "/login" not in self._driver.current_url:
                 # авторизация успешна
                 wait = WebDriverWait(self._driver, 60)
@@ -900,11 +1078,11 @@ class InstagramDirectClient:
         # 1. Фолбэк: просим пользователя залогиниться
         print("[LOGIN] Выполните вход вручную. После логина я сохраню cookies автоматически.")
         self._driver.get(f"{self._base_url}/accounts/login/")
-        time.sleep(5)
+        time.sleep(0.5)
         WebDriverWait(self._driver, 300).until(
             lambda d: "/direct" in d.current_url or "/inbox" in d.current_url
         )
-        time.sleep(3)
+        time.sleep(0.5)
         # 2. Сохраняем cookies после успешного входа
         self._save_cookies()
 
@@ -1040,6 +1218,9 @@ class InstagramDirectClient:
                         continue
                     preview_text = txt
                     break
+
+            if preview_text:
+                preview_text = self._normalize_text_value(preview_text)
 
             # 3) Время последнего сообщения (опционально)
             last_message_at_utc: Optional[datetime] = None
